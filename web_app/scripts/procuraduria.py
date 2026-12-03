@@ -16,7 +16,9 @@ USER_AGENT = (
 
 PREGUNTAS_GEOGRAFIA = {
     "atlantico": "Barranquilla", "antioquia": "Medellin", "colombia": "Bogota",
-    "cundinamarca": "Bogota", "valle del cauca": "Cali", "bolivar": "Cartagena",
+    "cundinamarca": "Bogota", "valle del cauca": "Cali",
+    "vallle del cauca": "Cali",  # así lo escribe el sitio (3 L); debe ir antes de "cauca"
+    "bolivar": "Cartagena",
     "santander": "Bucaramanga", "narino": "Pasto", "cordoba": "Monteria",
     "caldas": "Manizales", "risaralda": "Pereira", "quindio": "Armenia",
     "huila": "Neiva", "tolima": "Ibague", "cauca": "Popayan",
@@ -41,11 +43,13 @@ def resolver_captcha(texto: str, cedula: str, primer_nombre: str) -> str:
         v = m.group(1)
         return PALABRAS[v] if v in PALABRAS else int(v)
 
-    if "letras" in texto_lower and "nombre" in texto_lower:
-        return str(len(primer_nombre.replace(" ", "")))
-
-    if "nombre" in texto_lower and ("primeros" in texto_lower or "digitos" in texto_lower or "letras" in texto_lower):
-        return primer_nombre[:_n(texto_lower, 3)]
+    if "nombre" in texto_lower:
+        if ("cuantas" in texto_lower or "cantidad" in texto_lower) and "letras" in texto_lower:
+            return str(len(primer_nombre))
+        if "primeras" in texto_lower or "primeros" in texto_lower:
+            return primer_nombre[:_n(texto_lower, 3)]
+        if "primer nombre" in texto_lower:
+            return primer_nombre
 
     if "ultimos" in texto_lower and ("digitos" in texto_lower or "documento" in texto_lower):
         return cedula[-_n(texto_lower, 2):]
@@ -76,6 +80,7 @@ _ERRORES_PAGINA = [
     "error al procesar", "intente nuevamente", "datos incorrectos",
 ]
 TAMANIO_MINIMO_PDF = 10_000
+RONDAS_PREGUNTA = 5
 
 
 class CedulaNoRegistrada(RuntimeError):
@@ -136,60 +141,48 @@ async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -
             if radios:
                 await radios[0].click()
 
-            # CAPTCHA de texto (resolución local)
-            texto_captcha = await page.locator("#lblPregunta").inner_text(timeout=8_000)
-            if not texto_captcha:
-                raise RuntimeError("No se encontró texto del captcha en Procuraduría")
-            respuesta = resolver_captcha(texto_captcha, cedula, primer_nombre.upper())
-
-            # Buscar campo del captcha
-            campo_captcha = None
-            for selector in ["#txtCaptcha", "#captcha", "input[name*='captcha']",
-                             "input[name*='Captcha']", "input[name*='codigo']"]:
+            # Pregunta de verificación (resolución local). Si el server rechaza la respuesta
+            # (nombre con tilde, dos nombres, pregunta nueva) pone OTRA pregunta en la misma
+            # página (UpdatePanel, sin recarga): se responde ahí mismo en vez de reiniciar.
+            for ronda in range(1, RONDAS_PREGUNTA + 1):
+                texto_captcha = await page.locator("#lblPregunta").inner_text(timeout=8_000)
                 try:
-                    el = page.locator(selector).first
-                    if await el.count() > 0 and await el.is_visible():
-                        campo_captcha = el
-                        break
-                except Exception:
-                    continue
+                    respuesta = resolver_captcha(texto_captcha, cedula, primer_nombre)
+                except ValueError:
+                    respuesta = "0"  # pregunta desconocida: respuesta dummy para que el server la rote
+                print(f"[procuraduria:{cedula}] ronda {ronda}: {texto_captcha.strip()!r} -> {respuesta!r}", flush=True)
+                await page.locator("#txtRespuestaPregunta").fill(respuesta)
 
-            if campo_captcha is None:
-                todos_inputs = await page.locator("input[type='text']:visible").all()
-                if todos_inputs:
-                    campo_captcha = todos_inputs[-1]
+                await page.locator("#btnExportar").click(timeout=8_000, force=True)
 
-            if campo_captcha is None:
-                raise RuntimeError("No se encontró campo de captcha en Procuraduría")
+                # Postback parcial: el mensaje de rechazo anterior sigue en pantalla, así que el
+                # rechazo se detecta porque CAMBIA la pregunta. El server tarda hasta 60s.
+                try:
+                    await page.wait_for_function(
+                        """(q) => {
+                            const b = document.querySelector('#btnDescargar');
+                            if (b && b.offsetParent !== null) return true;
+                            if (document.body.innerText.toLowerCase().includes('no se encuentra registrado')) return true;
+                            const l = document.querySelector('#lblPregunta');
+                            return l && l.innerText !== q;
+                        }""",
+                        arg=texto_captcha,
+                        timeout=60_000,
+                    )
+                except PlaywrightTimeout:
+                    pass  # pregunta repetida tras rechazo, o server lento: se decide abajo
 
-            await campo_captcha.fill(respuesta)
-            await page.locator("#btnExportar").click(timeout=8_000, force=True)
-
-            # Esperar #btnDescargar — el server puede tardar hasta 60s, no se puede acelerar.
-            # Cédula inexistente: el server responde rápido con texto, no con botón.
-            try:
-                await page.wait_for_function(
-                    """() => {
-                        const b = document.querySelector('#btnDescargar');
-                        return (b && b.offsetParent !== null) ||
-                            document.body.innerText.toLowerCase().includes('no se encuentra registrado');
-                    }""",
-                    timeout=60_000,
-                )
-            except PlaywrightTimeout:
-                contenido = (await page.content()).lower()
-                for frase in _ERRORES_PAGINA:
-                    if frase in contenido:
-                        raise RuntimeError(f"Procuraduría rechazó la consulta: '{frase}' en página")
-                raise RuntimeError("Timeout esperando #btnDescargar en Procuraduría")
-
-            # Verificar que no hay error de captcha (el botón puede aparecer junto al error)
-            contenido = (await page.content()).lower()
-            if "no se encuentra registrado" in contenido:
-                raise CedulaNoRegistrada("Procuraduría: la cédula no se encuentra registrada en el sistema")
-            for frase in _ERRORES_PAGINA:
-                if frase in contenido:
-                    raise RuntimeError(f"Procuraduría devolvió error: '{frase}' en página")
+                if await page.locator("#btnDescargar").is_visible():
+                    break
+                contenido = (await page.inner_text("body")).lower()
+                if "no se encuentra registrado" in contenido:
+                    raise CedulaNoRegistrada("Procuraduría: la cédula no se encuentra registrada en el sistema")
+                # Rechazo = la pregunta cambió (el mensaje "no corresponde..." no siempre sale).
+                pregunta_nueva = await page.locator("#lblPregunta").inner_text(timeout=8_000)
+                if pregunta_nueva == texto_captcha and "no corresponde con lo que espera" not in contenido:
+                    raise RuntimeError("Procuraduría no respondió en 60s (servidor lento o caído)")
+            else:
+                raise RuntimeError(f"Procuraduría rechazó {RONDAS_PREGUNTA} respuestas seguidas (¿primer nombre correcto?)")
 
             async with page.expect_download(timeout=30_000) as dl_info:
                 await page.locator("#btnDescargar").click(timeout=8_000)
@@ -213,6 +206,7 @@ async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -
 async def descargar(cedula: str, primer_nombre: str, output_dir: str) -> str:
     """Retorna ruta del archivo generado. Reintenta hasta 2 veces antes de lanzar."""
     os.makedirs(output_dir, exist_ok=True)
+    primer_nombre = (primer_nombre.split() or [""])[0].upper()  # "Diego Alejandro" -> "DIEGO"
 
     ultimo_error: Exception = RuntimeError("Sin intentos realizados")
     for intento in range(1, 3):  # 2 intentos en lugar de 3
@@ -226,3 +220,24 @@ async def descargar(cedula: str, primer_nombre: str, output_dir: str) -> str:
                 await asyncio.sleep(2)
 
     raise RuntimeError(f"Procuraduría falló tras 2 intentos. Último error: {ultimo_error}")
+
+
+if __name__ == "__main__":
+    # Preguntas reales vistas en el sitio (dic-2026). Correr: python -m scripts.procuraduria
+    casos = {
+        "¿Escriba las dos primeras letras del primer nombre de la persona a la cual esta expidiendo el certificado?": "DI",
+        "¿Cual es el primer nombre de la persona a la cual esta expidiendo el certificado?": "DIEGO",
+        "¿Escriba la cantidad de letras del primer nombre de la persona a la cual esta expidiendo el certificado?": "5",
+        "¿Escriba los tres primeros digitos del documento a consultar?": "111",
+        "¿Escriba los dos ultimos digitos del documento a consultar?": "05",
+        "¿ Cuanto es 9 - 2 ?": "7",
+        "¿ Cuanto es 3 X 3 ?": "9",
+        "¿ Cual es la Capital de Colombia (sin tilde)?": "Bogota",
+        "¿ Cual es la Capital de Antioquia (sin tilde)?": "Medellin",
+        "¿ Cual es la Capital del Vallle del Cauca?": "Cali",
+        "¿ Cual es la Capital del Atlantico?": "Barranquilla",
+    }
+    for q, esperado in casos.items():
+        r = resolver_captcha(q, "1114480905", "DIEGO")
+        assert r == esperado, (q, r, esperado)
+    print("ok", len(casos), "preguntas")
