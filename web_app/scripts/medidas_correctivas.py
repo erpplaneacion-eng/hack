@@ -103,34 +103,18 @@ async def descargar(cedula: str, dia: str, mes: str, anio: str, output_dir: str)
                 "}"
             )
 
-            # Disparar el postback y esperar descarga directa
-            try:
-                async with page.expect_download(timeout=15_000) as dl_info:
-                    await page.evaluate(JS_CLICK)
-                descarga = await dl_info.value
-                nombre = descarga.suggested_filename or f"medidas_correctivas_{cedula}.pdf"
-                ruta_final = os.path.join(output_dir, nombre)
-                await descarga.save_as(ruta_final)
-                return ruta_final
-            except Exception:
-                pass  # Sin descarga directa — el resultado se muestra en página
+            await page.evaluate(JS_CLICK)
 
-            # Esperar que el resultado aparezca en página
+            # El resultado llega en página (sin descarga) y el servidor tarda ~45s (dic-2026).
+            # Esperar texto exclusivo del certificado: "medida"/"registra" ya están en el
+            # formulario y hacían imprimir la pantalla de "CARGANDO" como si fuera el PDF.
             try:
                 await page.wait_for_function(
-                    """() => {
-                        const t = document.body.innerText.toLowerCase();
-                        return t.length > 500 && (
-                            t.includes('no registra') ||
-                            t.includes('registra') ||
-                            t.includes('medida') ||
-                            t.includes('certificado')
-                        );
-                    }""",
-                    timeout=20_000,
+                    "() => document.body.innerText.toLowerCase().includes('registro interno de validaci')",
+                    timeout=150_000,
                 )
             except PlaywrightTimeout:
-                pass
+                raise RuntimeError("RNMC no devolvió el certificado en 150s (sitio de la Policía lento o caído)")
 
             try:
                 await page.pdf(

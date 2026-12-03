@@ -78,6 +78,10 @@ _ERRORES_PAGINA = [
 TAMANIO_MINIMO_PDF = 10_000
 
 
+class CedulaNoRegistrada(RuntimeError):
+    """Respuesta definitiva del server: reintentar no sirve."""
+
+
 async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -> str:
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -104,7 +108,8 @@ async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -
         await Stealth().apply_stealth_async(page)
 
         try:
-            await page.goto(URL_IFRAME, wait_until="domcontentloaded", timeout=30_000)
+            # 60s: el server tarda hasta ~40s en cargar en horas pico (dic-2026)
+            await page.goto(URL_IFRAME, wait_until="domcontentloaded", timeout=60_000)
 
             await page.locator("#ddlTipoID").select_option(value="1")
 
@@ -160,9 +165,17 @@ async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -
             await campo_captcha.fill(respuesta)
             await page.locator("#btnExportar").click(timeout=8_000, force=True)
 
-            # Esperar #btnDescargar — el server puede tardar hasta 60s, no se puede acelerar
+            # Esperar #btnDescargar — el server puede tardar hasta 60s, no se puede acelerar.
+            # Cédula inexistente: el server responde rápido con texto, no con botón.
             try:
-                await page.locator("#btnDescargar").wait_for(state="visible", timeout=60_000)
+                await page.wait_for_function(
+                    """() => {
+                        const b = document.querySelector('#btnDescargar');
+                        return (b && b.offsetParent !== null) ||
+                            document.body.innerText.toLowerCase().includes('no se encuentra registrado');
+                    }""",
+                    timeout=60_000,
+                )
             except PlaywrightTimeout:
                 contenido = (await page.content()).lower()
                 for frase in _ERRORES_PAGINA:
@@ -172,6 +185,8 @@ async def _intentar_descarga(cedula: str, primer_nombre: str, output_dir: str) -
 
             # Verificar que no hay error de captcha (el botón puede aparecer junto al error)
             contenido = (await page.content()).lower()
+            if "no se encuentra registrado" in contenido:
+                raise CedulaNoRegistrada("Procuraduría: la cédula no se encuentra registrada en el sistema")
             for frase in _ERRORES_PAGINA:
                 if frase in contenido:
                     raise RuntimeError(f"Procuraduría devolvió error: '{frase}' en página")
@@ -203,6 +218,8 @@ async def descargar(cedula: str, primer_nombre: str, output_dir: str) -> str:
     for intento in range(1, 3):  # 2 intentos en lugar de 3
         try:
             return await _intentar_descarga(cedula, primer_nombre, output_dir)
+        except CedulaNoRegistrada:
+            raise
         except Exception as e:
             ultimo_error = e
             if intento < 2:
